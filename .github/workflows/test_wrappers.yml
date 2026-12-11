@@ -48,7 +48,7 @@ jobs:
     name: Run native wrappers tests
     needs: [changes]
     if: needs.changes.outputs.native == 'true'
-    runs-on: ${{ github.repository_owner == 'supabase' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_owner == 'supabase' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
 
     steps:
       - name: Checkout code
@@ -115,7 +115,7 @@ jobs:
     name: Run Wasm wrappers tests
     needs: [changes]
     if: needs.changes.outputs.wasm == 'true'
-    runs-on: ${{ github.repository_owner == 'supabase' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_owner == 'supabase' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     env:
       # wasm-wrappers/fdw crates are now members of the root workspace, so
       # commands run from that directory must select them explicitly rather
@@ -179,7 +179,7 @@ jobs:
     name: Run extension upgrade test
     needs: [changes]
     if: needs.changes.outputs.native == 'true'
-    runs-on: ${{ github.repository_owner == 'supabase' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_owner == 'supabase' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
 
     steps:
       - name: Checkout code
