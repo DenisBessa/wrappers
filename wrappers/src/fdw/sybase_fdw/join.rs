@@ -6,7 +6,6 @@
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
-use odbc_api::{Connection, Cursor, ResultSetMetadata, buffers::TextRowSet};
 use pgrx::{
     AllocatedByRust, FromDatum, IntoDatum, PgBox,
     list::List,
@@ -20,7 +19,7 @@ use std::os::raw::c_int;
 use std::ptr;
 use std::sync::OnceLock;
 
-use super::sybase_fdw::{checkin, checkout, value_to_cell};
+use super::sybase_fdw::{close_registered_stream, next_stream_row, open_stream, value_to_cell};
 use supabase_wrappers::prelude::*;
 
 // ---------------------------------------------------------------------------
@@ -65,12 +64,17 @@ struct JoinScanState {
     conn_str: String,
     /// PostgreSQL type of each result column, in result order
     type_oids: Vec<Oid>,
-    /// Fetched result rows (string values from ODBC), filled on the first
-    /// IterateForeignScan: a scan Postgres never runs must not connect.
-    rows: Vec<Vec<Option<String>>>,
+    /// Open cursor of the remote query, by id in the stream registry of
+    /// `sybase_fdw.rs`. Rows are read one batch at a time: the whole result
+    /// used to be fetched into a `Vec` here, and a join on part of the key
+    /// (CTLANCTO x GEDCTF_WEB_PAGAMENTO on codi_emp alone) grew the backend
+    /// to 17 GB until the OOM killer restarted the cluster (KOROK-967). That
+    /// `Vec` also outlived a cancelled query, since an abort never reaches
+    /// EndForeignScan; the registry is closed by the transaction callback.
+    stream: Option<u64>,
+    /// The remote query runs on the first IterateForeignScan: a scan
+    /// Postgres never runs must not connect.
     executed: bool,
-    /// Current row index during iteration
-    row_idx: usize,
     /// Pre-allocated values array for ExecStoreVirtualTuple
     values: Vec<Datum>,
     /// Pre-allocated nulls array for ExecStoreVirtualTuple
@@ -905,9 +909,8 @@ unsafe extern "C-unwind" fn sybase_begin_foreign_scan(
                 .iter()
                 .map(|c| Oid::from_datum(c.constvalue, false).unwrap())
                 .collect(),
-            rows: Vec::new(),
+            stream: None,
             executed: false,
-            row_idx: 0,
             values: Vec::new(),
             nulls: Vec::new(),
         };
@@ -928,44 +931,15 @@ unsafe extern "C-unwind" fn sybase_begin_foreign_scan(
 }
 
 fn execute_join_query(state: &mut JoinScanState) {
-    let conn = checkout(&state.conn_str)
-        .unwrap_or_else(|e| pgrx::error!("SybaseFdw join: ODBC connection failed: {e}"));
-
-    if let Err(e) = fetch_join_rows(&conn, state) {
-        pgrx::error!("SybaseFdw join: query failed: {e}\nSQL: {}", state.sql);
-    }
-
-    // Every row was fetched, so no cursor is left open on the connection.
-    checkin(&state.conn_str, conn);
+    state.stream = open_stream(&state.conn_str, &state.sql)
+        .unwrap_or_else(|e| pgrx::error!("SybaseFdw join: query failed: {e}\nSQL: {}", state.sql));
     state.executed = true;
 }
 
-fn fetch_join_rows(
-    conn: &Connection<'static>,
-    state: &mut JoinScanState,
-) -> Result<(), odbc_api::Error> {
-    let Some(mut cursor) = conn.execute(&state.sql, ())? else {
-        return Ok(());
-    };
-    let num_cols = cursor.num_result_cols()? as usize;
-    let batch_size = 5000;
-    let mut buffers = TextRowSet::for_cursor(batch_size, &mut cursor, Some(4096))?;
-    let mut row_set_cursor = cursor.bind_buffer(&mut buffers)?;
-
-    while let Some(batch) = row_set_cursor.fetch()? {
-        for row_idx in 0..batch.num_rows() {
-            let mut values = Vec::with_capacity(num_cols);
-            for col_idx in 0..num_cols {
-                let value = batch
-                    .at(col_idx, row_idx)
-                    .map(|bytes| String::from_utf8_lossy(bytes).to_string());
-                values.push(value);
-            }
-            state.rows.push(values);
-        }
+fn close_join_stream(state: &mut JoinScanState) {
+    if let Some(id) = state.stream.take() {
+        close_registered_stream(&state.conn_str, id);
     }
-
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -998,11 +972,14 @@ unsafe extern "C-unwind" fn sybase_iterate_foreign_scan(
             clear(slot);
         }
 
-        if state.row_idx >= state.rows.len() {
+        let Some(id) = state.stream else {
             return slot;
-        }
-
-        let row = &state.rows[state.row_idx];
+        };
+        let row = match next_stream_row(id) {
+            Ok(Some(row)) => row,
+            Ok(None) => return slot,
+            Err(e) => pgrx::error!("SybaseFdw join: fetch failed: {e}\nSQL: {}", state.sql),
+        };
 
         for (i, &type_oid) in state.type_oids.iter().enumerate() {
             let val = row.get(i).and_then(|v| v.as_deref());
@@ -1024,7 +1001,6 @@ unsafe extern "C-unwind" fn sybase_iterate_foreign_scan(
         (*slot).tts_isnull = state.nulls.as_mut_ptr();
         pg_sys::ExecStoreVirtualTuple(slot);
 
-        state.row_idx += 1;
         slot
     }
 }
@@ -1041,8 +1017,11 @@ unsafe extern "C-unwind" fn sybase_re_scan_foreign_scan(node: *mut pg_sys::Forei
             return (orig.re_scan_foreign_scan.unwrap())(node);
         }
 
+        // The ODBC cursor cannot rewind: the next IterateForeignScan runs
+        // the remote query again, like a table scan does.
         let state = &mut *((*node).fdw_state as *mut JoinScanState);
-        state.row_idx = 0;
+        close_join_stream(state);
+        state.executed = false;
     }
 }
 
@@ -1091,7 +1070,8 @@ unsafe extern "C-unwind" fn sybase_end_foreign_scan(node: *mut pg_sys::ForeignSc
 
         let state_ptr = (*node).fdw_state as *mut JoinScanState;
         if !state_ptr.is_null() {
-            let _ = Box::from_raw(state_ptr);
+            let mut state = Box::from_raw(state_ptr);
+            close_join_stream(&mut state);
             (*node).fdw_state = ptr::null_mut();
         }
     }

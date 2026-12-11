@@ -67,6 +67,13 @@ pub(crate) struct FdwState<E: Into<ErrorReport>, W: ForeignDataWrapper<E>> {
     // memory context
     tmp_ctx: MemoryContext,
 
+    // SYBASE FORK (KOROK-967): memory of the row in the scan slot, a child of
+    // `tmp_ctx` reset on every `iterate_foreign_scan`. The datums used to be
+    // allocated in `tmp_ctx` itself, which lives until the end of the scan:
+    // every text/numeric value read stayed allocated, 331 MB for 1 million
+    // rows of a 150-byte column. Null at planning time.
+    row_ctx: MemoryContext,
+
     // query result list
     values: Vec<Datum>,
     nulls: Vec<bool>,
@@ -97,6 +104,7 @@ impl<E: Into<ErrorReport>, W: ForeignDataWrapper<E>> FdwState<E, W> {
             aggregates: Vec::new(),
             group_by: Vec::new(),
             tmp_ctx,
+            row_ctx: ptr::null_mut(),
             values: Vec::new(),
             nulls: Vec::new(),
             row: Row::new(),
@@ -181,8 +189,10 @@ impl<E: Into<ErrorReport>, W: ForeignDataWrapper<E>> Drop for FdwState<E, W> {
 
         // remove the allocated memory context
         unsafe {
+            // `row_ctx` is a child of `tmp_ctx` and goes with it
             memctx::delete_wrappers_memctx(self.tmp_ctx);
             self.tmp_ctx = ptr::null::<MemoryContextData>() as _;
+            self.row_ctx = ptr::null_mut();
         }
     }
 }
@@ -814,6 +824,14 @@ impl<E: Into<ErrorReport>, W: ForeignDataWrapper<E>> FdwState<E, W> {
                 }
             });
 
+            let row_ctx = pg_sys::AllocSetContextCreateExtended(
+                tmp_ctx,
+                c"Wrappers_row".as_ptr(),
+                pg_sys::ALLOCSET_DEFAULT_MINSIZE as usize,
+                pg_sys::ALLOCSET_DEFAULT_INITSIZE as usize,
+                pg_sys::ALLOCSET_DEFAULT_MAXSIZE as usize,
+            );
+
             Self {
                 foreigntableid,
                 instance: Some(instance),
@@ -825,6 +843,7 @@ impl<E: Into<ErrorReport>, W: ForeignDataWrapper<E>> FdwState<E, W> {
                 aggregates: private.aggregates,
                 group_by: private.group_by,
                 tmp_ctx,
+                row_ctx,
                 values: Vec::new(),
                 nulls: Vec::new(),
                 row: Row::new(),
@@ -1777,6 +1796,10 @@ pub(super) extern "C-unwind" fn iterate_foreign_scan<
         let slot = (*node).ss.ss_ScanTupleSlot;
         polyfill::exec_clear_tuple(slot);
 
+        // SYBASE FORK (KOROK-967): the slot is empty, so nothing points to
+        // the previous row anymore.
+        pg_sys::MemoryContextReset(state.row_ctx);
+
         state.row.clear();
 
         let result = state.iter_scan();
@@ -1794,7 +1817,7 @@ pub(super) extern "C-unwind" fn iterate_foreign_scan<
             }
 
             let is_agg = state.is_aggregate_scan();
-            PgMemoryContexts::For(state.tmp_ctx).switch_to(|_| {
+            PgMemoryContexts::For(state.row_ctx).switch_to(|_| {
                 for i in 0..state.row.cells.len() {
                     let att_idx = state.tgts[i].num - 1;
                     let cell = state.row.cells.get_unchecked_mut(i);
@@ -1817,13 +1840,18 @@ pub(super) extern "C-unwind" fn iterate_foreign_scan<
                     // by Sort) to re-read tts_values after zeroing tts_nvalid —
                     // resulting in a SIGSEGV when a Sort node is present (ORDER BY).
                     // Form a proper HeapTuple and use ExecStoreHeapTuple instead.
+                    // SYBASE FORK (KOROK-967): the tuple belongs to `row_ctx`,
+                    // not to the slot (`shouldFree = false`). A slot that
+                    // still holds the last row when the scan stops early
+                    // (LIMIT) is cleared after `end_foreign_scan` deleted the
+                    // context, and would free a tuple that no longer exists.
                     let desc = (*slot).tts_tupleDescriptor;
                     let htup = pg_sys::heap_form_tuple(
                         desc,
                         state.values.as_mut_ptr(),
                         state.nulls.as_mut_ptr(),
                     );
-                    pg_sys::ExecStoreHeapTuple(htup, slot, true);
+                    pg_sys::ExecStoreHeapTuple(htup, slot, false);
                 } else {
                     (*slot).tts_values = state.values.as_mut_ptr();
                     (*slot).tts_isnull = state.nulls.as_mut_ptr();
