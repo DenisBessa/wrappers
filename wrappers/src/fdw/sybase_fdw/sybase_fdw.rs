@@ -92,6 +92,39 @@ fn take_stream(id: u64) -> Option<StreamingScan> {
     OPEN_STREAMS.with_borrow_mut(|streams| streams.remove(&id))
 }
 
+/// Run `sql` on a pooled connection and keep its cursor open, registered
+/// until `close_registered_stream` or the end of the transaction. `None` when
+/// the statement returns no result set.
+pub(super) fn open_stream(conn_str: &str, sql: &str) -> SybaseFdwResult<Option<u64>> {
+    Ok(StreamingScan::open(checkout(conn_str)?, sql)?.map(register_stream))
+}
+
+/// Next row of a stream, as owned values. `None` at the end of the result
+/// set, or when the transaction already closed the stream.
+pub(super) fn next_stream_row(id: u64) -> SybaseFdwResult<Option<Vec<Option<String>>>> {
+    let next = OPEN_STREAMS.with_borrow_mut(|streams| {
+        streams
+            .get_mut(&id)
+            .map(|stream| stream.next_row().map(|values| values.map(<[_]>::to_vec)))
+            .transpose()
+    })?;
+    Ok(next.flatten())
+}
+
+/// Close a stream. If the cursor was drained to EOF, the connection goes back
+/// to the pool for the next scan; if not (Postgres stopped reading early:
+/// LIMIT, JOIN early-exit, rescan), the connection is dropped — closing a
+/// FreeTDS cursor mid-stream leaves the wire protocol out of sync ("Bad token
+/// from the server: Datastream processing out of sync") on the next query
+/// over the same connection.
+pub(super) fn close_registered_stream(conn_str: &str, id: u64) {
+    if let Some(stream) = take_stream(id)
+        && stream.eof
+    {
+        checkin(conn_str, stream.into_connection());
+    }
+}
+
 fn register_xact_cleanup() {
     if !CLEAR_REGISTERED.replace(true) {
         // PreCommit, not Commit: an ERROR after the commit record is a PANIC.
@@ -917,36 +950,17 @@ impl SybaseFdw {
         // re-execution (e.g. rescans).
         self.close_stream();
 
-        match StreamingScan::open(checkout(&self.conn_str)?, sql) {
-            Ok(Some(stream)) => {
-                self.stream = Some(register_stream(stream));
-                Ok(())
-            }
-            Ok(None) => {
-                // Statement produced no result set (DDL, etc.) — leave stream
-                // unset; `iter_scan` will return None on the first call.
-                // The connection was consumed; create a fresh one for the
-                // next scan.
-                Ok(())
-            }
-            Err(e) => Err(e),
-        }
+        // No result set (DDL, etc.) leaves the stream unset; `iter_scan`
+        // returns None on the first call.
+        self.stream = open_stream(&self.conn_str, sql)?;
+        Ok(())
     }
 
-    /// Drop any in-progress stream. If the cursor was drained to EOF, the
-    /// underlying connection goes back to the pool for the next scan; if not (e.g. PG stopped iterating early because of LIMIT or a
-    /// JOIN early-exit), the connection is dropped — closing a FreeTDS
-    /// cursor mid-stream leaves the wire protocol out of sync ("Bad token
-    /// from the server: Datastream processing out of sync") on the next
-    /// query over the same connection.
+    /// Drop any in-progress stream; see `close_registered_stream`.
     fn close_stream(&mut self) {
-        if let Some(stream) = self.stream.take().and_then(take_stream)
-            && stream.eof
-        {
-            checkin(&self.conn_str, stream.into_connection());
+        if let Some(id) = self.stream.take() {
+            close_registered_stream(&self.conn_str, id);
         }
-        // else: drop the whole StreamingScan including the connection;
-        // the next scan will open a fresh one.
     }
 
     fn do_execute_query_with_stats(
@@ -1228,17 +1242,10 @@ impl ForeignDataWrapper<SybaseFdwError> for SybaseFdw {
             return Ok(None);
         };
 
-        // Collect the raw values out of the borrow before calling
-        // `value_to_cell` (which can't run while `stream` is borrowed).
-        let next = OPEN_STREAMS.with_borrow_mut(|streams| {
-            streams
-                .get_mut(&id)
-                .map(|stream| stream.next_row().map(|values| values.map(<[_]>::to_vec)))
-                .transpose()
-        })?;
-        let owned_values: Vec<Option<String>> = match next.flatten() {
-            Some(values) => values,
-            None => return Ok(None),
+        // Owned values: `value_to_cell` can't run while the stream registry
+        // is borrowed.
+        let Some(owned_values) = next_stream_row(id)? else {
+            return Ok(None);
         };
 
         let mut tgt_row = Row::new();
