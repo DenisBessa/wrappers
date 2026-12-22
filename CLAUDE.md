@@ -105,6 +105,8 @@ pub struct MyFdw { ... }
 | ClickHouse     | `clickhouse_fdw` | Yes            | Yes                |
 | MySQL          | `mysql_fdw`      | Yes            | Yes                |
 | Stripe         | `stripe_fdw`     | Yes            | No                 |
+| MongoDB        | `mongodb_fdw`    | Yes            | No                 |
+| DynamoDB       | `dynamodb_fdw`   | Yes            | No                 |
 | S3 Vectors     | `s3vectors_fdw`  | Yes            | No                 |
 | S3             | `s3_fdw`         | No             | No                 |
 | Firebase       | `firebase_fdw`   | No             | No                 |
@@ -112,15 +114,16 @@ pub struct MyFdw { ... }
 | Auth0          | `auth0_fdw`      | No             | No                 |
 | AWS Cognito    | `cognito_fdw`    | No             | No                 |
 | DuckDB         | `duckdb_fdw`     | No             | No                 |
-| Apache Iceberg | `iceberg_fdw`    | No             | No                 |
+| Apache Iceberg | `iceberg_fdw`    | Yes            | No                 |
 | Logflare       | `logflare_fdw`   | No             | No                 |
 | Redis          | `redis_fdw`      | No             | No                 |
 | SQL Server     | `mssql_fdw`      | No             | Yes                |
+| Sybase         | `sybase_fdw`     | No             | Yes                |
 | HelloWorld     | `helloworld_fdw` | No (demo)      | No                 |
 
 ### Wasm FDWs (wasm-wrappers/fdw/)
 
-Cal.com, Calendly, Clerk, Cloudflare D1, HubSpot, Infura, Notion, Orb, Paddle, Shopify, Slack, Snowflake
+Cal.com, Calendly, Clerk, Cloudflare D1, HubSpot, Infura, Langfuse, Notion, OpenAPI, Orb, Paddle, Shopify, Slack, Snowflake
 
 ## Development Workflows
 
@@ -353,7 +356,7 @@ Key types from `supabase_wrappers::prelude`:
 
 `iter_scan` is reused unchanged; `tgt_cols` must match the SELECT order exactly so column-name lookup works.
 
-FDWs that support aggregate pushdown: BigQuery, ClickHouse, MySQL.
+FDWs that support aggregate pushdown: BigQuery, ClickHouse, MySQL, SQL Server, Sybase.
 
 ## PostgreSQL Version Support
 
